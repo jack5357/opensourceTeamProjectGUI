@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <errno.h>
-#define SERVER_IP "127.0.0.1"
+#define SERVER_IP ""
 #define CHAT_PORT 8080
 #define BUFFER_SIZE 1024
 #define NICKNAME_SIZE 30
@@ -395,19 +395,12 @@ void on_file_button_clicked(GtkWidget *widget, gpointer data) {
     gtk_widget_destroy(file_dialog);
 }/* 채팅 메시지 전송 */
 void on_send_button_clicked(GtkWidget *widget, gpointer data) {
-    fprintf(stderr, "[DEBUG] nickname=%s, socket=%d\n",
-            my_nickname, chat_sock_fd);
-
     const gchar *text = gtk_entry_get_text(message_entry);
-
     if (text[0] != '\0' && chat_sock_fd != -1) {
         char message[BUFFER_SIZE + NICKNAME_SIZE + 10];
-
         snprintf(message, sizeof(message),
                  "MSG:%s: %s", my_nickname, text);
-
         send_all(chat_sock_fd, message, strlen(message));
-
         gtk_entry_set_text(message_entry, "");
     }
 }/* 서버 메시지 수신 및 파일 전송 알림 처리 */
@@ -418,8 +411,6 @@ void *receive_thread(void *arg) {
            (bytes_read = recv(chat_sock_fd, buffer,
                               sizeof(buffer) - 1, 0)) > 0) {
         buffer[bytes_read] = '\0';
-        fprintf(stderr, "[RECV] %s\n", buffer);
-        fflush(stderr);
         if (strncmp(buffer, "FILE_ALERT:", 11) == 0) {
             char *save_ptr = NULL;
             char *alert_data = buffer + 11;
@@ -654,7 +645,7 @@ int main(int argc, char *argv[]) {
     int status;
     app = gtk_application_new(
         "org.gtk.messenger",
-        G_APPLICATION_NON_UNIQUE);
+        G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
     status = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
