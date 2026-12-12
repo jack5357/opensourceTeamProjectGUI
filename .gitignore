@@ -1,0 +1,18 @@
+
+# Build directories
+bin/
+build/
+
+# Object files
+*.o
+
+# Executable files
+*.exe
+
+# Temporary files
+*.tmp
+*.log
+
+# IDE settings
+.vscode/
+.idea/
