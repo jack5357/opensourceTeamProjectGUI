@@ -400,8 +400,14 @@ void on_send_button_clicked(GtkWidget *widget, gpointer data) {
         char message[BUFFER_SIZE + NICKNAME_SIZE + 10];
         snprintf(message, sizeof(message),
                  "MSG:%s: %s", my_nickname, text);
-        send_all(chat_sock_fd, message, strlen(message));
-        gtk_entry_set_text(message_entry, "");
+        if (send_all(chat_sock_fd, message, strlen(message)) < 0) {
+    perror("[CLIENT] Message send failed");
+    show_status("[CLIENT] Message send failed.");
+} else {
+    printf("[CLIENT] Message sent: %s\n", message);
+    show_status("[CLIENT] Message sent.");
+    gtk_entry_set_text(message_entry, "");
+}
     }
 }/* 서버 메시지 수신 및 파일 전송 알림 처리 */
 void *receive_thread(void *arg) {
