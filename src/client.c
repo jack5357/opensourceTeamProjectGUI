@@ -1,96 +1,95 @@
-#include <gtk/gtk.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <pthread.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <errno.h>
-#define SERVER_IP ""
-#define CHAT_PORT 8080
-#define BUFFER_SIZE 1024
-#define NICKNAME_SIZE 30
-#define ROOM_NAME_SIZE 50
-#define FILE_TRANSFER_PORT 8081
-GtkTextView *chat_output;
-GtkEntry *message_entry;
-GtkWidget *main_window;
-char my_nickname[NICKNAME_SIZE] = "";
-char my_external_ip[16] = "";
-int chat_sock_fd = -1;
-typedef struct {
-    int listen_sock;
-    char filepath[BUFFER_SIZE];
-} FileSendArgs;
-typedef struct {
-    char sender_ip[16];
-    int port;
-    char filename[BUFFER_SIZE];
-    long filesize;
-    char sender_nickname[NICKNAME_SIZE];
-} FileRecvArgs;
-/* 함수 선언 */
-static gboolean add_message_to_textview(gpointer data);
-static void show_status(const char *message);
-static int send_all(int sock_fd, const void *data, size_t length);
-static int write_all(int file_fd, const void *data, size_t length);
-static int get_external_ip(char *ip_buffer, size_t buffer_size);
-static int create_file_listener(int port);
-void on_send_button_clicked(GtkWidget *widget, gpointer data);
-void on_file_button_clicked(GtkWidget *widget, gpointer data);
-void connect_and_start_chat(const char *nickname, const char *room_name, gint response);
-void *receive_thread(void *arg);
-void *file_receive_client_thread(void *arg);
-void *file_send_server_thread(void *arg);
-/* 채팅 화면에 메시지 출력 */
-static gboolean add_message_to_textview(gpointer data) {
-    const char *message = (const char *)data;
-    GtkTextBuffer *text_buffer;
-    GtkTextIter end_iter;
-    text_buffer = gtk_text_view_get_buffer(chat_output);
-    gtk_text_buffer_get_end_iter(text_buffer, &end_iter);
-    gtk_text_buffer_insert(text_buffer, &end_iter, message, -1);
-    gtk_text_buffer_insert(text_buffer, &end_iter, "\n", -1);
-    GtkWidget *scroll_area = gtk_widget_get_parent(GTK_WIDGET(chat_output));
-    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(
-        GTK_SCROLLED_WINDOW(scroll_area));
-    gtk_adjustment_set_value(adjustment,
-                             gtk_adjustment_get_upper(adjustment));
-    g_free(data);
-    return G_SOURCE_REMOVE;
-}/* GUI 메시지 전달 */
-static void show_status(const char *message) {
-    g_idle_add(add_message_to_textview, g_strdup(message));
-}/* 모든 데이터를 전송할 때까지 반복 */
-static int send_all(int sock_fd, const void *data, size_t length) {
-    const char *bytes = (const char *)data;
-    size_t sent_total = 0;
-    while (sent_total < length) {
-        ssize_t sent = send(sock_fd, bytes + sent_total,
-                            length - sent_total, MSG_NOSIGNAL);
-        if (sent < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
+        } else if (response == 2) {
+            snprintf(command, sizeof(command),
+                     "JOIN_ROOM:%s", room_name);
+            send_all(chat_sock_fd, command, strlen(command));
         }
-        if (sent == 0)
-            return -1;
-        sent_total += (size_t)sent;
     }
-    return 0;
-}/* 파일 데이터 전체 기록 */
-static int write_all(int file_fd, const void *data, size_t length) {
-    const char *bytes = (const char *)data;
-    size_t written_total = 0;
-    while (written_total < length) {
-        ssize_t written = write(file_fd, bytes + written_total,
-                                length - written_total);
-        if (written < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
+}/* GTK 메인 화면 및 닉네임 입력 */
+static void activate(GtkApplication *app, gpointer user_data) {
+    main_window = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(main_window), "C/GTK Messenger");
+    gtk_window_set_default_size(GTK_WINDOW(main_window), 600, 400);
+    GtkWidget *vertical_box =
+        gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_add(GTK_CONTAINER(main_window), vertical_box);
+    GtkWidget *scrolled_window =
+        gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_vexpand(scrolled_window, TRUE);
+    gtk_box_pack_start(GTK_BOX(vertical_box), scrolled_window,
+                       TRUE, TRUE, 0);
+    chat_output = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_editable(chat_output, FALSE);
+    gtk_text_view_set_cursor_visible(chat_output, FALSE);
+    gtk_container_add(GTK_CONTAINER(scrolled_window),
+                      GTK_WIDGET(chat_output));
+    GtkWidget *horizontal_box =
+        gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_box_pack_start(GTK_BOX(vertical_box), horizontal_box,
+                       FALSE, TRUE, 0);
+    message_entry = GTK_ENTRY(gtk_entry_new());
+    gtk_box_pack_start(GTK_BOX(horizontal_box),
+                       GTK_WIDGET(message_entry), TRUE, TRUE, 0);
+    g_signal_connect(message_entry, "activate",
+                     G_CALLBACK(on_send_button_clicked), NULL);
+    GtkWidget *send_button = gtk_button_new_with_label("Send");
+    gtk_box_pack_start(GTK_BOX(horizontal_box), send_button,
+                       FALSE, FALSE, 0);
+    g_signal_connect(send_button, "clicked",
+                     G_CALLBACK(on_send_button_clicked), NULL);
+    GtkWidget *file_button = gtk_button_new_with_label("File");
+    gtk_box_pack_start(GTK_BOX(horizontal_box), file_button,
+                       FALSE, FALSE, 0);
+    g_signal_connect(file_button, "clicked",
+                     G_CALLBACK(on_file_button_clicked), NULL);
+    /* 최초 실행 시 닉네임 및 채팅방 입력 창 표시 */
+    GtkWidget *setup_dialog = gtk_dialog_new_with_buttons(
+        "Messenger Setup",
+        GTK_WINDOW(main_window),
+        GTK_DIALOG_MODAL,
+        "Cancel", GTK_RESPONSE_CANCEL,
+        "Create", 1,
+        "Join", 2,
+        NULL);
+    GtkWidget *content_area = gtk_dialog_get_content_area(
+        GTK_DIALOG(setup_dialog));
+    GtkWidget *nickname_label = gtk_label_new("Nickname:");
+    GtkWidget *nickname_entry = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(nickname_entry),
+                             NICKNAME_SIZE - 1);
+    GtkWidget *room_label = gtk_label_new("Room Name:");
+    GtkWidget *room_entry = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(room_entry),
+                             ROOM_NAME_SIZE - 1);
+    gtk_container_add(GTK_CONTAINER(content_area), nickname_label);
+    gtk_container_add(GTK_CONTAINER(content_area), nickname_entry);
+    gtk_container_add(GTK_CONTAINER(content_area), room_label);
+    gtk_container_add(GTK_CONTAINER(content_area), room_entry);
+    gtk_widget_show_all(setup_dialog);
+    gint response = gtk_dialog_run(GTK_DIALOG(setup_dialog));
+    const char *nickname = gtk_entry_get_text(
+        GTK_ENTRY(nickname_entry));
+    const char *room_name = gtk_entry_get_text(
+        GTK_ENTRY(room_entry));
+    if ((response == 1 || response == 2) &&
+        nickname[0] != '\0' && room_name[0] != '\0') {
+        snprintf(my_nickname, sizeof(my_nickname),
+                 "%s", nickname);
+        connect_and_start_chat(my_nickname, room_name, response);
+        if (chat_sock_fd != -1)
+            gtk_widget_show_all(main_window);
+    }
+    gtk_widget_destroy(setup_dialog);
+}/* 프로그램 시작 및 종료 */
+int main(int argc, char *argv[]) {
+    GtkApplication *app;
+    int status;
+    app = gtk_application_new(
+        "org.gtk.messenger",
+        G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
+    status = g_application_run(G_APPLICATION(app), argc, argv);
+    g_object_unref(app);
+    if (chat_sock_fd != -1)
+        close(chat_sock_fd);
+    return status;
+}
