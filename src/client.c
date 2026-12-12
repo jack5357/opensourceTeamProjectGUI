@@ -1,3 +1,547 @@
+#include <gtk/gtk.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <errno.h>
+#define SERVER_IP ""
+#define CHAT_PORT 8080
+#define BUFFER_SIZE 1024
+#define NICKNAME_SIZE 30
+#define ROOM_NAME_SIZE 50
+#define FILE_TRANSFER_PORT 8081
+GtkTextView *chat_output;
+GtkEntry *message_entry;
+GtkWidget *main_window;
+char my_nickname[NICKNAME_SIZE] = "";
+char my_external_ip[16] = "";
+int chat_sock_fd = -1;
+typedef struct {
+    int listen_sock;
+    char filepath[BUFFER_SIZE];
+} FileSendArgs;
+typedef struct {
+    char sender_ip[16];
+    int port;
+    char filename[BUFFER_SIZE];
+    long filesize;
+    char sender_nickname[NICKNAME_SIZE];
+} FileRecvArgs;
+/* 함수 선언 */
+static gboolean add_message_to_textview(gpointer data);
+static void show_status(const char *message);
+static int send_all(int sock_fd, const void *data, size_t length);
+static int write_all(int file_fd, const void *data, size_t length);
+static int get_external_ip(char *ip_buffer, size_t buffer_size);
+static int create_file_listener(int port);
+void on_send_button_clicked(GtkWidget *widget, gpointer data);
+void on_file_button_clicked(GtkWidget *widget, gpointer data);
+void connect_and_start_chat(const char *nickname, const char *room_name, gint response);
+void *receive_thread(void *arg);
+void *file_receive_client_thread(void *arg);
+void *file_send_server_thread(void *arg);
+/* 채팅 화면에 메시지 출력 */
+static gboolean add_message_to_textview(gpointer data) {
+    const char *message = (const char *)data;
+    GtkTextBuffer *text_buffer;
+    GtkTextIter end_iter;
+    text_buffer = gtk_text_view_get_buffer(chat_output);
+    gtk_text_buffer_get_end_iter(text_buffer, &end_iter);
+    gtk_text_buffer_insert(text_buffer, &end_iter, message, -1);
+    gtk_text_buffer_insert(text_buffer, &end_iter, "\n", -1);
+    GtkWidget *scroll_area = gtk_widget_get_parent(GTK_WIDGET(chat_output));
+    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(
+        GTK_SCROLLED_WINDOW(scroll_area));
+    gtk_adjustment_set_value(adjustment,
+                             gtk_adjustment_get_upper(adjustment));
+    g_free(data);
+    return G_SOURCE_REMOVE;
+}/* GUI 메시지 전달 */
+static void show_status(const char *message) {
+    g_idle_add(add_message_to_textview, g_strdup(message));
+}/* 모든 데이터를 전송할 때까지 반복 */
+static int send_all(int sock_fd, const void *data, size_t length) {
+    const char *bytes = (const char *)data;
+    size_t sent_total = 0;
+    while (sent_total < length) {
+        ssize_t sent = send(sock_fd, bytes + sent_total,
+                            length - sent_total, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (sent == 0)
+            return -1;
+        sent_total += (size_t)sent;
+    }
+    return 0;
+}/* 파일 데이터 전체 기록 */
+static int write_all(int file_fd, const void *data, size_t length) {
+    const char *bytes = (const char *)data;
+    size_t written_total = 0;
+    while (written_total < length) {
+        ssize_t written = write(file_fd, bytes + written_total,
+                                length - written_total);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (written == 0)
+            return -1;
+        written_total += (size_t)written;
+    }
+    return 0;
+}/* 외부 IP 주소 확인 */
+static int get_external_ip(char *ip_buffer, size_t buffer_size) {
+    const char *command = "curl -s icanhazip.com > external_ip.txt";
+    int status = system(command);
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr,
+                "[ERROR] Failed to execute curl command to get external IP. (Status: %d)\n",
+                status);
+        remove("external_ip.txt");
+        return -1;
+    }
+    FILE *fp = fopen("external_ip.txt", "r");
+    if (fp == NULL) {
+        fprintf(stderr, "[ERROR] Failed to open external_ip.txt.\n");
+        remove("external_ip.txt");
+        return -1;
+    }
+    if (fgets(ip_buffer, (int)buffer_size, fp) == NULL) {
+        fclose(fp);
+        fprintf(stderr, "[ERROR] Failed to read IP from file.\n");
+        remove("external_ip.txt");
+        return -1;
+    }
+    fclose(fp);
+    ip_buffer[strcspn(ip_buffer, "\r\n")] = '\0';
+    remove("external_ip.txt");
+    return 0;
+}/* 파일 전송용 포트를 미리 열어 연결 대기 */
+static int create_file_listener(int port) {
+    int listen_sock;
+    int option = 1;
+    struct sockaddr_in server_addr;
+    listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_sock < 0)
+        return -1;
+    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR,
+               &option, sizeof(option));
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(port);
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(listen_sock, (struct sockaddr *)&server_addr,
+             sizeof(server_addr)) < 0 || listen(listen_sock, 1) < 0) {
+        int saved_errno = errno;
+        close(listen_sock);
+        errno = saved_errno;
+        return -1;
+    }
+    return listen_sock;
+}/* 파일 송신 스레드 */
+void *file_send_server_thread(void *arg) {
+    FileSendArgs *args = (FileSendArgs *)arg;
+    int listen_sock = -1;
+    int data_sock = -1;
+    int file_fd = -1;
+    int transfer_ok = 1;
+    struct sockaddr_in client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    char file_buffer[BUFFER_SIZE];
+    ssize_t read_bytes;
+    if (args == NULL)
+        return NULL;
+    listen_sock = args->listen_sock;
+    file_fd = open(args->filepath, O_RDONLY);
+    if (file_fd < 0) {
+        show_status("[SERVER] Failed to open file for sending.");
+        goto cleanup;
+    }
+    show_status("[SERVER] Waiting for receiver to connect...");
+    data_sock = accept(listen_sock,
+                       (struct sockaddr *)&client_addr,
+                       &client_len);
+    if (data_sock < 0) {
+        show_status("[SERVER] File transfer accept failed.");
+        goto cleanup;
+    }
+    show_status("[SERVER] Receiver connected. Starting file transfer...");
+    while ((read_bytes = read(file_fd, file_buffer,
+                              sizeof(file_buffer))) > 0) {
+        if (send_all(data_sock, file_buffer,
+                     (size_t)read_bytes) < 0) {
+            show_status("[SERVER] File transfer error during send.");
+            transfer_ok = 0;
+            break;
+        }
+    }
+    if (read_bytes < 0) {
+        show_status("[SERVER] File transfer error during send.");
+        transfer_ok = 0;
+    }
+    if (transfer_ok)
+        show_status("[SERVER] File sent successfully.");
+cleanup:
+    if (data_sock >= 0)
+        close(data_sock);
+    if (listen_sock >= 0)
+        close(listen_sock);
+    if (file_fd >= 0)
+        close(file_fd);
+    free(args);
+    return NULL;
+}/* 파일 수신 스레드 */
+void *file_receive_client_thread(void *arg) {
+    FileRecvArgs *args = (FileRecvArgs *)arg;
+    int data_sock = -1;
+    int file_fd = -1;
+    struct sockaddr_in sender_addr;
+    char file_buffer[BUFFER_SIZE];
+    char recv_filename[BUFFER_SIZE + 5];
+    long received_size = 0;
+    int receive_ok = 1;
+    ssize_t recv_bytes;
+    if (args == NULL)
+        return NULL;
+    snprintf(recv_filename, sizeof(recv_filename),
+             "recv_%s", args->filename);
+    file_fd = open(recv_filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file_fd < 0) {
+        show_status("[SERVER] Failed to create file for receiving.");
+        goto cleanup;
+    }
+    data_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (data_sock < 0) {
+        show_status("[SERVER] Failed to create file receive socket.");
+        goto cleanup;
+    }
+    memset(&sender_addr, 0, sizeof(sender_addr));
+    sender_addr.sin_family = AF_INET;
+    sender_addr.sin_port = htons(args->port);
+    if (inet_pton(AF_INET, args->sender_ip,
+                  &sender_addr.sin_addr) <= 0) {
+        show_status("[SERVER] Invalid sender IP address.");
+        goto cleanup;
+    }
+    if (connect(data_sock, (struct sockaddr *)&sender_addr,
+                sizeof(sender_addr)) < 0) {
+        char error_message[160];
+        snprintf(error_message, sizeof(error_message),
+                 "[SERVER] Failed to connect to file sender: %s",
+                 strerror(errno));
+        show_status(error_message);
+        goto cleanup;
+    }
+    show_status("[SERVER] Connected to sender. Receiving file...");
+    while (received_size < args->filesize) {
+        size_t request_size = sizeof(file_buffer);
+        long remaining = args->filesize - received_size;
+        if (remaining < (long)request_size)
+            request_size = (size_t)remaining;
+        recv_bytes = recv(data_sock, file_buffer, request_size, 0);
+        if (recv_bytes < 0) {
+            if (errno == EINTR)
+                continue;
+            receive_ok = 0;
+            break;
+        }
+        if (recv_bytes == 0) {
+            receive_ok = 0;
+            break;
+        }
+        if (write_all(file_fd, file_buffer,
+                      (size_t)recv_bytes) < 0) {
+            receive_ok = 0;
+            break;
+        }
+        received_size += recv_bytes;
+    }
+    if (received_size == args->filesize && receive_ok) {
+        char success_message[BUFFER_SIZE + 80];
+        snprintf(success_message, sizeof(success_message),
+                 "[SERVER] File received successfully as %s.",
+                 recv_filename);
+        show_status(success_message);
+    } else {
+        show_status("[SERVER] File receive completed but size mismatch or error.");
+    }
+cleanup:
+    if (data_sock >= 0)
+        close(data_sock);
+    if (file_fd >= 0)
+        close(file_fd);
+    free(args);
+    return NULL;
+}/* 파일 선택 및 수신 대상 지정 */
+void on_file_button_clicked(GtkWidget *widget, gpointer data) {
+    GtkWidget *file_dialog;
+    gint result;
+    file_dialog = gtk_file_chooser_dialog_new(
+        "Select File to Send",
+        GTK_WINDOW(main_window),
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "Cancel", GTK_RESPONSE_CANCEL,
+        "Select", GTK_RESPONSE_ACCEPT,
+        NULL);
+    result = gtk_dialog_run(GTK_DIALOG(file_dialog));
+    if (result == GTK_RESPONSE_ACCEPT) {
+        char *filepath = gtk_file_chooser_get_filename(
+            GTK_FILE_CHOOSER(file_dialog));
+        GtkWidget *target_dialog = gtk_dialog_new_with_buttons(
+            "Enter Target Nickname",
+            GTK_WINDOW(main_window),
+            GTK_DIALOG_MODAL,
+            "Cancel", GTK_RESPONSE_CANCEL,
+            "Send", GTK_RESPONSE_ACCEPT,
+            NULL);
+        GtkWidget *content_area = gtk_dialog_get_content_area(
+            GTK_DIALOG(target_dialog));
+        GtkWidget *target_entry = gtk_entry_new();
+        gtk_container_add(GTK_CONTAINER(content_area), target_entry);
+        gtk_widget_show_all(target_dialog);
+        gint target_result = gtk_dialog_run(GTK_DIALOG(target_dialog));
+        if (target_result == GTK_RESPONSE_ACCEPT) {
+            const gchar *target_nickname = gtk_entry_get_text(
+                GTK_ENTRY(target_entry));
+            struct stat file_info;
+            if (stat(filepath, &file_info) == 0) {
+                char *filename = strrchr(filepath, '/');
+                char request_message[BUFFER_SIZE];
+                const char *sender_ip = my_external_ip;
+                int transfer_port = FILE_TRANSFER_PORT;
+                if (filename != NULL)
+                    filename++;
+                else
+                    filename = filepath;
+                if (sender_ip[0] == '\0' ||
+                    strcmp(sender_ip, "127.0.0.1") == 0) {
+                    show_status("[SERVER] ERROR: External IP not ready. File transfer failed.");
+                    gtk_widget_destroy(target_dialog);
+                    gtk_widget_destroy(file_dialog);
+                    g_free(filepath);
+                    return;
+                }
+                snprintf(request_message, sizeof(request_message),
+                         "FILE_REQ:%s:%s:%ld:%s:%d",
+                         target_nickname,
+                         filename,
+                         (long)file_info.st_size,
+                         sender_ip,
+                         transfer_port);
+                FileSendArgs *thread_args = malloc(sizeof(*thread_args));
+                if (thread_args == NULL) {
+                    show_status("[SERVER] Memory allocation failed.");
+                } else {
+                    thread_args->listen_sock =
+                        create_file_listener(transfer_port);
+                    snprintf(thread_args->filepath,
+                             sizeof(thread_args->filepath),
+                             "%s", filepath);
+                    if (thread_args->listen_sock < 0) {
+                        char error_message[160];
+                        snprintf(error_message, sizeof(error_message),
+                                 "[SERVER] Failed to bind/listen for file transfer: %s",
+                                 strerror(errno));
+                        show_status(error_message);
+                        free(thread_args);
+                    } else if (chat_sock_fd == -1 ||
+                               send_all(chat_sock_fd, request_message,
+                                        strlen(request_message)) < 0) {
+                        show_status("[SERVER] Connection lost.");
+                        close(thread_args->listen_sock);
+                        free(thread_args);
+                    } else {
+                        pthread_t transfer_thread;
+                        int thread_result = pthread_create(
+                            &transfer_thread,
+                            NULL,
+                            file_send_server_thread,
+                            thread_args);
+                        if (thread_result != 0) {
+                            show_status("[SERVER] Failed to start file send thread.");
+                            close(thread_args->listen_sock);
+                            free(thread_args);
+                        } else {
+                            pthread_detach(transfer_thread);
+                            char status_message[BUFFER_SIZE];
+                            snprintf(status_message, sizeof(status_message),
+                                     "[SERVER] Request sent to send '%s' (%ld bytes) to %s. Sender IP: %s",
+                                     filename,
+                                     (long)file_info.st_size,
+                                     target_nickname,
+                                     sender_ip);
+                            show_status(status_message);
+                        }
+                    }
+                }
+            } else {
+                show_status("[SERVER] Failed to get file information.");
+            }
+        }
+        gtk_widget_destroy(target_dialog);
+        g_free(filepath);
+    }
+    gtk_widget_destroy(file_dialog);
+}/* 채팅 메시지 전송 */
+void on_send_button_clicked(GtkWidget *widget, gpointer data) {
+    const gchar *text = gtk_entry_get_text(message_entry);
+    if (text[0] != '\0' && chat_sock_fd != -1) {
+        char message[BUFFER_SIZE + NICKNAME_SIZE + 10];
+        snprintf(message, sizeof(message),
+                 "MSG:%s: %s", my_nickname, text);
+        send_all(chat_sock_fd, message, strlen(message));
+        gtk_entry_set_text(message_entry, "");
+    }
+}/* 서버 메시지 수신 및 파일 전송 알림 처리 */
+void *receive_thread(void *arg) {
+    char buffer[BUFFER_SIZE];
+    int bytes_read;
+    while (chat_sock_fd != -1 &&
+           (bytes_read = recv(chat_sock_fd, buffer,
+                              sizeof(buffer) - 1, 0)) > 0) {
+        buffer[bytes_read] = '\0';
+        if (strncmp(buffer, "FILE_ALERT:", 11) == 0) {
+            char *save_ptr = NULL;
+            char *alert_data = buffer + 11;
+            char *sender_nickname =
+                strtok_r(alert_data, ":", &save_ptr);
+            char *filename =
+                strtok_r(NULL, ":", &save_ptr);
+            char *filesize_text =
+                strtok_r(NULL, ":", &save_ptr);
+            char *sender_ip =
+                strtok_r(NULL, ":", &save_ptr);
+            char *port_text =
+                strtok_r(NULL, ":", &save_ptr);
+            if (sender_nickname && filename && filesize_text &&
+                sender_ip && port_text) {
+                FileRecvArgs *thread_args =
+                    malloc(sizeof(*thread_args));
+                if (thread_args == NULL) {
+                    show_status("[SERVER] Memory allocation failed for file receive.");
+                    continue;
+                }
+                snprintf(thread_args->sender_nickname,
+                         sizeof(thread_args->sender_nickname),
+                         "%s", sender_nickname);
+                snprintf(thread_args->filename,
+                         sizeof(thread_args->filename),
+                         "%s", filename);
+                snprintf(thread_args->sender_ip,
+                         sizeof(thread_args->sender_ip),
+                         "%s", sender_ip);
+                thread_args->filesize = atol(filesize_text);
+                thread_args->port = atoi(port_text);
+                if (thread_args->filesize < 0 ||
+                    thread_args->port <= 0 ||
+                    thread_args->port > 65535) {
+                    show_status("[SERVER] Invalid file alert format received.");
+                    free(thread_args);
+                    continue;
+                }
+                pthread_t receive_tid;
+                int thread_result = pthread_create(
+                    &receive_tid,
+                    NULL,
+                    file_receive_client_thread,
+                    thread_args);
+                if (thread_result != 0) {
+                    show_status("[SERVER] Failed to start file receive thread.");
+                    free(thread_args);
+                } else {
+                    pthread_detach(receive_tid);
+                    char alert_message[BUFFER_SIZE];
+                    snprintf(alert_message, sizeof(alert_message),
+                             "[SERVER] Receiving file '%s' from %s...",
+                             filename, sender_nickname);
+                    show_status(alert_message);
+                }
+            } else {
+                show_status("[SERVER] Invalid file alert format received.");
+            }
+        } else {
+            show_status(buffer);
+        }
+    }
+    if (chat_sock_fd != -1) {
+        show_status("[SERVER] Connection lost.");
+        close(chat_sock_fd);
+        chat_sock_fd = -1;
+    }
+    return NULL;
+}/* 서버 연결 및 채팅방 설정 */
+void connect_and_start_chat(const char *nickname,
+                            const char *room_name, gint response) {
+    struct sockaddr_in server_addr;
+    chat_sock_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (chat_sock_fd < 0) {
+        fprintf(stderr, "Socket creation error\n");
+        return;
+    }
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(CHAT_PORT);
+    if (inet_pton(AF_INET, SERVER_IP,
+                  &server_addr.sin_addr) <= 0) {
+        fprintf(stderr, "Invalid address/ Address not supported\n");
+        close(chat_sock_fd);
+        chat_sock_fd = -1;
+        return;
+    }
+    if (connect(chat_sock_fd, (struct sockaddr *)&server_addr,
+                sizeof(server_addr)) < 0) {
+        perror("Connection Failed");
+        close(chat_sock_fd);
+        chat_sock_fd = -1;
+        return;
+    }
+    /* 닉네임 서버 등록 */
+    if (send_all(chat_sock_fd, nickname, strlen(nickname)) < 0) {
+        close(chat_sock_fd);
+        chat_sock_fd = -1;
+        return;
+    }
+    /* 외부 IP 확인 */
+    if (get_external_ip(my_external_ip,
+                        sizeof(my_external_ip)) != 0) {
+        show_status("[SERVER] WARNING: Failed to get external IP. File transfers may fail.");
+        my_external_ip[0] = '\0';
+    } else {
+        char status_message[80];
+        snprintf(status_message, sizeof(status_message),
+                 "[SERVER] External IP registered: %s",
+                 my_external_ip);
+        show_status(status_message);
+    }
+    /* 수신 스레드 생성 */
+    pthread_t receive_tid;
+    int thread_result = pthread_create(
+        &receive_tid, NULL, receive_thread, NULL);
+    if (thread_result != 0) {
+        fprintf(stderr, "Receive thread creation failed\n");
+        close(chat_sock_fd);
+        chat_sock_fd = -1;
+        return;
+    }
+    pthread_detach(receive_tid);
+    /* 채팅방 생성 또는 입장 요청 */
+    if (room_name != NULL && room_name[0] != '\0' && chat_sock_fd != -1) {
+        char command[ROOM_NAME_SIZE + 15];
+        if (response == 1) {
+            snprintf(command, sizeof(command),
+                     "CREATE_ROOM:%s", room_name);
+            send_all(chat_sock_fd, command, strlen(command));
         } else if (response == 2) {
             snprintf(command, sizeof(command),
                      "JOIN_ROOM:%s", room_name);
