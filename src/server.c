@@ -3,126 +3,192 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <pthread.h>
-#include <signal.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
-
+#include <pthread.h>
 #define CHAT_PORT 8080
-#define MAX_CLIENTS 20
-#define MAX_ROOMS 50
+#define MAX_CLIENTS 10
 #define BUFFER_SIZE 1024
-#define NICK_SIZE 30
-#define ROOM_SIZE 50
-
+#define NICKNAME_SIZE 30
+#define ROOM_NAME_SIZE 50
 typedef struct {
-    int fd;
-    int active;
-    char nickname[NICK_SIZE];
-    char room[ROOM_SIZE];
-} Client;
-
-static Client clients[MAX_CLIENTS];
-static char rooms[MAX_ROOMS][ROOM_SIZE];
-static int room_count = 0;
-static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static int send_all(int fd, const char *data, size_t length) {
-    size_t sent = 0;
-    while (sent < length) {
-        ssize_t n = send(fd, data + sent, length - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+    int socket_fd;
+    char nickname[NICKNAME_SIZE];
+    char room_name[ROOM_NAME_SIZE];
+} ClientInfo;
+ClientInfo clients[MAX_CLIENTS];
+int client_count = 0;
+pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* 소켓에 문자열 전체를 전송 */
+int send_all(int sock_fd, const char *message) {
+    size_t total = 0;
+    size_t length = strlen(message);
+    while (total < length) {
+        ssize_t sent = send(sock_fd, message + total,
+                            length - total, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR)
+                continue;
             return -1;
         }
-        if (n == 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
-static int send_line(int fd, const char *message) {
-    char line[BUFFER_SIZE + 2];
-    int n = snprintf(line, sizeof(line), "%s\n", message);
-    if (n < 0 || (size_t)n >= sizeof(line)) return -1;
-    return send_all(fd, line, (size_t)n);
-}
-
-/* TCP 스트림에서 개행 문자까지 한 줄을 읽습니다. */
-static int read_line(int fd, char *buffer, size_t size) {
-    size_t used = 0;
-    while (used + 1 < size) {
-        char ch;
-        ssize_t n = recv(fd, &ch, 1, 0);
-        if (n == 0) return 0;
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        if (sent == 0)
             return -1;
-        }
-        if (ch == '\n') break;
-        if (ch != '\r') buffer[used++] = ch;
+        total += (size_t)sent;
     }
-    buffer[used] = '\0';
-    return 1;
-}
-
-static int find_client_slot(void) {
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        if (!clients[i].active) return i;
-    return -1;
-}
-
-static int nickname_exists(const char *nickname) {
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        if (clients[i].active &&
-            strcmp(clients[i].nickname, nickname) == 0) return 1;
     return 0;
-}
-
-static int room_exists(const char *room) {
-    for (int i = 0; i < room_count; i++)
-        if (strcmp(rooms[i], room) == 0) return 1;
-    return 0;
-}
-
-static void broadcast_room_locked(const char *room, const char *message) {
-    char line[BUFFER_SIZE + 2];
-    int n = snprintf(line, sizeof(line), "%s\n", message);
-    if (n < 0 || (size_t)n >= sizeof(line)) return;
-
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i].active && strcmp(clients[i].room, room) == 0) {
-            if (send_all(clients[i].fd, line, (size_t)n) < 0) {
-                /* 해당 클라이언트 스레드가 연결 종료를 정리합니다. */
+}/* 채팅방에 속한 사용자들에게 메시지 전달 */
+void send_system_message_to_room(const char *room_name,
+                                 const char *message) {
+    pthread_mutex_lock(&clients_mutex);
+    for (int i = 0; i < client_count; i++) {
+        if (strcmp(clients[i].room_name, room_name) == 0) {
+            send_all(clients[i].socket_fd, message);
+        }
+    }
+    pthread_mutex_unlock(&clients_mutex);
+}/* 닉네임을 기준으로 특정 클라이언트에게 메시지 전달 */
+int send_to_client(const char *target_nickname, const char *message) {
+    int found = 0;
+    pthread_mutex_lock(&clients_mutex);
+    for (int i = 0; i < client_count; i++) {
+        if (strcmp(clients[i].nickname, target_nickname) == 0) {
+            send_all(clients[i].socket_fd, message);
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_mutex);
+    return found;
+}/* 접속 종료 클라이언트를 목록에서 삭제 */
+void remove_client(int sock_fd) {
+    char leaving_room[ROOM_NAME_SIZE] = "";
+    char leaving_nickname[NICKNAME_SIZE] = "";
+    pthread_mutex_lock(&clients_mutex);
+    for (int i = 0; i < client_count; i++) {
+        if (clients[i].socket_fd == sock_fd) {
+            snprintf(leaving_room, sizeof(leaving_room), "%s",
+                     clients[i].room_name);
+            snprintf(leaving_nickname, sizeof(leaving_nickname), "%s",
+                     clients[i].nickname);
+            for (int j = i; j < client_count - 1; j++) {
+                clients[j] = clients[j + 1];
+            }
+            client_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_mutex);
+    close(sock_fd);
+    if (leaving_room[0] != '\0') {
+        char leave_msg[120];
+        printf("Client disconnected: %s from room %s\n",
+               leaving_nickname, leaving_room);
+        snprintf(leave_msg, sizeof(leave_msg),
+                 "[SERVER] %s has left the chat room.",
+                 leaving_nickname);
+        send_system_message_to_room(leaving_room, leave_msg);
+    }
+}/* 클라이언트가 참여한 채팅방 정보 갱신 */
+void set_client_room(const char *nickname, const char *new_room) {
+    pthread_mutex_lock(&clients_mutex);
+    for (int i = 0; i < client_count; i++) {
+        if (strcmp(clients[i].nickname, nickname) == 0) {                sender_ip = strtok_r(NULL, ":", &saveptr);
+                sender_port = strtok_r(NULL, ":", &saveptr);
+            }
+            if (target && filename && filesize &&
+                sender_ip && sender_port) {
+                char alert_msg[BUFFER_SIZE];
+                snprintf(alert_msg, sizeof(alert_msg),
+                         "FILE_ALERT:%s:%s:%s:%s:%s",
+                         nickname, filename, filesize,
+                         sender_ip, sender_port);
+                if (send_to_client(target, alert_msg)) {
+                    printf("File transfer alert sent from %s to %s\n",
+                           nickname, target);
+                    snprintf(success_msg, sizeof(success_msg),
+                             "[SERVER] File request sent to %s.",
+                             target);
+                    send_all(client_sock, success_msg);
+                } else {
+                    snprintf(fail_msg, sizeof(fail_msg),
+                             "[SERVER] User %s not found.",
+                             target);
+                    send_all(client_sock, fail_msg);
+                }
+            } else {
+                send_all(client_sock,
+                         "[SERVER] File request format error.");
             }
         }
-    }
-}
-
-static void remove_client(int slot) {
-    char room[ROOM_SIZE] = "";
-    char nickname[NICK_SIZE] = "";
-
-    pthread_mutex_lock(&mutex);
-    if (clients[slot].active) {
-        snprintf(room, sizeof(room), "%s", clients[slot].room);
-        snprintf(nickname, sizeof(nickname), "%s", clients[slot].nickname);
-        clients[slot].active = 0;
-        clients[slot].fd = -1;
-        clients[slot].room[0] = '\0';
-
-        if (room[0]) {
-            char message[128];
-            snprintf(message, sizeof(message), "[SERVER] %s 님이 퇴장했습니다.", nickname);
-            broadcast_room_locked(room, message);
+        /* 정의되지 않은 명령어 처리 */
+        else {
+            send_all(client_sock,
+                     "[SERVER] Unknown command or protocol error.");
         }
     }
-    pthread_mutex_unlock(&mutex);
+    /* 3. 연결 종료 및 자원 정리 */
+    remove_client(client_sock);
+    return NULL;
+}/* 서버 초기화 및 클라이언트 접속 대기 */
+int main(void) {
+    int server_sock;
+    int new_sock;
+    struct sockaddr_in server_addr;
+    struct sockaddr_in client_addr;
+    socklen_t client_len;
+    pthread_t tid;
+    if ((server_sock = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+        perror("socket creation failed");
+        exit(EXIT_FAILURE);
+    }
+    int opt = 1;
+    setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR,
+               &opt, sizeof(opt));
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    server_addr.sin_port = htons(CHAT_PORT);
+    if (bind(server_sock, (struct sockaddr *)&server_addr,
+             sizeof(server_addr)) < 0) {
+        perror("bind failed");
+        close(server_sock);
+        exit(EXIT_FAILURE);
+    }
+    if (listen(server_sock, 3) < 0) {
+        perror("listen failed");
+        close(server_sock);
+        exit(EXIT_FAILURE);
+    }
+    printf("Chat Server running on port %d...\n", CHAT_PORT);
+    while (1) {
+        client_len = sizeof(client_addr);
+        new_sock = accept(server_sock,
+                          (struct sockaddr *)&client_addr,
+                          &client_len);
+        if (new_sock < 0) {
+            perror("accept failed");
+            continue;
+        }
+        int *client_arg = malloc(sizeof(int));
+        if (client_arg == NULL) {
+            perror("memory allocation failed");
+            close(new_sock);
+            continue;
+        }
+        *client_arg = new_sock;
+        int thread_error = pthread_create(&tid, NULL,
+                                          handle_client, client_arg);
+        if (thread_error != 0) {
+            fprintf(stderr, "thread creation failed: %s\n",
+                    strerror(thread_error));
+            free(client_arg);
+            close(new_sock);
+            continue;
+        }
+        pthread_detach(tid);
+    }
+    close(server_sock);
+    return 0;
 }
 
-static void *handle_client(void *arg) {
-    int fd = *(int *)arg;
-    free(arg);
-
-    char line[BUFFER_SIZE];
