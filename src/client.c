@@ -418,6 +418,8 @@ void *receive_thread(void *arg) {
            (bytes_read = recv(chat_sock_fd, buffer,
                               sizeof(buffer) - 1, 0)) > 0) {
         buffer[bytes_read] = '\0';
+        fprintf(stderr, "[RECV] %s\n", buffer);
+        fflush(stderr);
         if (strncmp(buffer, "FILE_ALERT:", 11) == 0) {
             char *save_ptr = NULL;
             char *alert_data = buffer + 11;
