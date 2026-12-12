@@ -3,126 +3,126 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <errno.h>
-#include <pthread.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-
-#define SERVER_IP "127.0.0.1"
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <errno.h>
+#define SERVER_IP ""
 #define CHAT_PORT 8080
 #define BUFFER_SIZE 1024
-#define NICK_SIZE 30
-#define ROOM_SIZE 50
-
-static GtkWidget *main_window;
-static GtkWidget *chat_view;
-static GtkWidget *message_entry;
-static int chat_fd = -1;
-static pthread_t receive_tid;
-static pthread_mutex_t send_mutex = PTHREAD_MUTEX_INITIALIZER;
-static char my_nickname[NICK_SIZE];
-
-static gboolean append_message(gpointer data) {
-    char *message = data;
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(chat_view));
-    GtkTextIter end;
-    gtk_text_buffer_get_end_iter(buffer, &end);
-    gtk_text_buffer_insert(buffer, &end, message, -1);
-    gtk_text_buffer_insert(buffer, &end, "\n", 1);
-
-    GtkWidget *viewport = gtk_widget_get_parent(chat_view);
-    GtkWidget *scroll = viewport ? gtk_widget_get_parent(viewport) : NULL;
-    if (GTK_IS_SCROLLED_WINDOW(scroll)) {
-        GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
-        gtk_adjustment_set_value(adj, gtk_adjustment_get_upper(adj));
-    }
-    g_free(message);
+#define NICKNAME_SIZE 30
+#define ROOM_NAME_SIZE 50
+#define FILE_TRANSFER_PORT 8081
+GtkTextView *chat_output;
+GtkEntry *message_entry;
+GtkWidget *main_window;
+char my_nickname[NICKNAME_SIZE] = "";
+char my_external_ip[16] = "";
+int chat_sock_fd = -1;
+typedef struct {
+    int listen_sock;
+    char filepath[BUFFER_SIZE];
+} FileSendArgs;
+typedef struct {
+    char sender_ip[16];
+    int port;
+    char filename[BUFFER_SIZE];
+    long filesize;
+    char sender_nickname[NICKNAME_SIZE];
+} FileRecvArgs;
+/* 함수 선언 */
+static gboolean add_message_to_textview(gpointer data);
+static void show_status(const char *message);
+static int send_all(int sock_fd, const void *data, size_t length);
+static int write_all(int file_fd, const void *data, size_t length);
+static int get_external_ip(char *ip_buffer, size_t buffer_size);
+static int create_file_listener(int port);
+void on_send_button_clicked(GtkWidget *widget, gpointer data);
+void on_file_button_clicked(GtkWidget *widget, gpointer data);
+void connect_and_start_chat(const char *nickname, GtkWidget *parent_window);
+void *receive_thread(void *arg);
+void *file_receive_client_thread(void *arg);
+void *file_send_server_thread(void *arg);
+/* 채팅 화면에 메시지 출력 */
+static gboolean add_message_to_textview(gpointer data) {
+    const char *message = (const char *)data;
+    GtkTextBuffer *text_buffer;
+    GtkTextIter end_iter;
+    text_buffer = gtk_text_view_get_buffer(chat_output);
+    gtk_text_buffer_get_end_iter(text_buffer, &end_iter);
+    gtk_text_buffer_insert(text_buffer, &end_iter, message, -1);
+    gtk_text_buffer_insert(text_buffer, &end_iter, "\n", -1);
+    GtkWidget *scroll_area = gtk_widget_get_parent(GTK_WIDGET(chat_output));
+    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(
+        GTK_SCROLLED_WINDOW(scroll_area));
+    gtk_adjustment_set_value(adjustment,
+                             gtk_adjustment_get_upper(adjustment));
+    g_free(data);
     return G_SOURCE_REMOVE;
-}
-
-static void show_message(const char *message) {
-    g_idle_add(append_message, g_strdup(message));
-}
-
-static int send_line(const char *message) {
-    if (chat_fd < 0) return -1;
-
-    char line[BUFFER_SIZE + 2];
-    int length = snprintf(line, sizeof(line), "%s\n", message);
-    if (length < 0 || (size_t)length >= sizeof(line)) return -1;
-
-    pthread_mutex_lock(&send_mutex);
-    size_t sent = 0;
-    while (sent < (size_t)length) {
-        ssize_t n = send(chat_fd, line + sent, (size_t)length - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            pthread_mutex_unlock(&send_mutex);
+}/* GUI 메시지 전달 */
+static void show_status(const char *message) {
+    g_idle_add(add_message_to_textview, g_strdup(message));
+}/* 모든 데이터를 전송할 때까지 반복 */
+static int send_all(int sock_fd, const void *data, size_t length) {
+    const char *bytes = (const char *)data;
+    size_t sent_total = 0;
+    while (sent_total < length) {
+        ssize_t sent = send(sock_fd, bytes + sent_total,
+                            length - sent_total, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR)
+                continue;
             return -1;
         }
-        if (n == 0) {
-            pthread_mutex_unlock(&send_mutex);
+        if (sent == 0)
             return -1;
-        }
-        sent += (size_t)n;
+        sent_total += (size_t)sent;
     }
-    pthread_mutex_unlock(&send_mutex);
     return 0;
-}
-
-static void *receive_thread(void *unused) {
-    (void)unused;
-    int fd = chat_fd;
-    char line[BUFFER_SIZE];
-    size_t used = 0;
-    char buffer[512];
-
-    while (fd >= 0) {
-        ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
+}/* 파일 데이터 전체 기록 */
+static int write_all(int file_fd, const void *data, size_t length) {
+    const char *bytes = (const char *)data;
+    size_t written_total = 0;
+    while (written_total < length) {
+        ssize_t written = write(file_fd, bytes + written_total,
+                                length - written_total);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
         }
-        if (n == 0) break;
-
-        for (ssize_t i = 0; i < n; i++) {
-            if (buffer[i] == '\n') {
-                line[used] = '\0';
-                if (used) show_message(line);
-                used = 0;
-            } else if (buffer[i] != '\r' && used + 1 < sizeof(line)) {
-                line[used++] = buffer[i];
-            }
-        }
+        if (written == 0)
+            return -1;
+        written_total += (size_t)written;
     }
-
-    show_message("[SYSTEM] 서버와 연결이 끊어졌습니다.");
-    return NULL;
-}
-
-static void on_send_clicked(GtkWidget *widget, gpointer data) {
-    (void)widget;
-    (void)data;
-    const char *text = gtk_entry_get_text(GTK_ENTRY(message_entry));
-    if (!text || !text[0]) return;
-
-    char command[BUFFER_SIZE + 8];
-    snprintf(command, sizeof(command), "MSG:%s", text);
-    if (send_line(command) < 0)
-        show_message("[SYSTEM] 메시지 전송에 실패했습니다.");
-    else
-        gtk_entry_set_text(GTK_ENTRY(message_entry), "");
-}
-
-static void on_entry_activate(GtkEntry *entry, gpointer data) {
-    (void)entry;
-    on_send_clicked(NULL, data);
-}
-
-static void on_window_destroy(GtkWidget *widget, gpointer data) {
-    (void)widget;
-    (void)data;
-    if (chat_fd >= 0) {
-        shutdown(chat_fd, SHUT_RDWR);
-        close(chat_fd);
-        chat_fd = -1;
+    return 0;
+}/* 외부 IP 주소 확인 */
+static int get_external_ip(char *ip_buffer, size_t buffer_size) {
+    const char *command = "curl -s icanhazip.com > external_ip.txt";
+    int status = system(command);
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr,
+                "[ERROR] Failed to execute curl command to get external IP. (Status: %d)\n",
+                status);
+        remove("external_ip.txt");
+        return -1;
+    }
+    FILE *fp = fopen("external_ip.txt", "r");
+    if (fp == NULL) {
+        fprintf(stderr, "[ERROR] Failed to open external_ip.txt.\n");
+        remove("external_ip.txt");
+        return -1;
+    }
+    if (fgets(ip_buffer, (int)buffer_size, fp) == NULL) {
+        fclose(fp);
+        fprintf(stderr, "[ERROR] Failed to read IP from file.\n");
+        remove("external_ip.txt");
+        return -1;
+    }
+    fclose(fp);
+    ip_buffer[strcspn(ip_buffer, "\r\n")] = '\0';
+    remove("external_ip.txt");
