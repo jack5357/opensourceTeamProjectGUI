@@ -94,35 +94,3 @@ static int write_all(int file_fd, const void *data, size_t length) {
             if (errno == EINTR)
                 continue;
             return -1;
-        }
-        if (written == 0)
-            return -1;
-        written_total += (size_t)written;
-    }
-    return 0;
-}/* 외부 IP 주소 확인 */
-static int get_external_ip(char *ip_buffer, size_t buffer_size) {
-    const char *command = "curl -s icanhazip.com > external_ip.txt";
-    int status = system(command);
-    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr,
-                "[ERROR] Failed to execute curl command to get external IP. (Status: %d)\n",
-                status);
-        remove("external_ip.txt");
-        return -1;
-    }
-    FILE *fp = fopen("external_ip.txt", "r");
-    if (fp == NULL) {
-        fprintf(stderr, "[ERROR] Failed to open external_ip.txt.\n");
-        remove("external_ip.txt");
-        return -1;
-    }
-    if (fgets(ip_buffer, (int)buffer_size, fp) == NULL) {
-        fclose(fp);
-        fprintf(stderr, "[ERROR] Failed to read IP from file.\n");
-        remove("external_ip.txt");
-        return -1;
-    }
-    fclose(fp);
-    ip_buffer[strcspn(ip_buffer, "\r\n")] = '\0';
-    remove("external_ip.txt");
