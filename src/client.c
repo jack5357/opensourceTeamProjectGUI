@@ -395,12 +395,19 @@ void on_file_button_clicked(GtkWidget *widget, gpointer data) {
     gtk_widget_destroy(file_dialog);
 }/* 채팅 메시지 전송 */
 void on_send_button_clicked(GtkWidget *widget, gpointer data) {
+    fprintf(stderr, "[DEBUG] nickname=%s, socket=%d\n",
+            my_nickname, chat_sock_fd);
+
     const gchar *text = gtk_entry_get_text(message_entry);
+
     if (text[0] != '\0' && chat_sock_fd != -1) {
         char message[BUFFER_SIZE + NICKNAME_SIZE + 10];
+
         snprintf(message, sizeof(message),
                  "MSG:%s: %s", my_nickname, text);
+
         send_all(chat_sock_fd, message, strlen(message));
+
         gtk_entry_set_text(message_entry, "");
     }
 }/* 서버 메시지 수신 및 파일 전송 알림 처리 */
