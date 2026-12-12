@@ -43,7 +43,7 @@ static int get_external_ip(char *ip_buffer, size_t buffer_size);
 static int create_file_listener(int port);
 void on_send_button_clicked(GtkWidget *widget, gpointer data);
 void on_file_button_clicked(GtkWidget *widget, gpointer data);
-void connect_and_start_chat(const char *nickname, GtkWidget *parent_window);
+void connect_and_start_chat(const char *nickname, const char *room_name, gint response);
 void *receive_thread(void *arg);
 void *file_receive_client_thread(void *arg);
 void *file_send_server_thread(void *arg);
