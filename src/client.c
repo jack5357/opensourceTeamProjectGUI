@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <errno.h>
-#define SERVER_IP ""
+#define SERVER_IP "127.0.0.1"
 #define CHAT_PORT 8080
 #define BUFFER_SIZE 1024
 #define NICKNAME_SIZE 30
