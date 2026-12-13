@@ -195,18 +195,18 @@ static void process_command_line(int client_sock,
     }
     /* 파일 전송 요청 처리 */
     else if (strcmp(command, "FILE_REQ") == 0) {
-        char *saveptr = NULL;
+        char *save_ptr = NULL;
         char *target = NULL;
         char *filename = NULL;
         char *filesize = NULL;
         char *sender_ip = NULL;
         char *sender_port = NULL;
         if (param != NULL) {
-            target = strtok_r(param, ":", &saveptr);
-            filename = strtok_r(NULL, ":", &saveptr);
-            filesize = strtok_r(NULL, ":", &saveptr);
-            sender_ip = strtok_r(NULL, ":", &saveptr);
-            sender_port = strtok_r(NULL, ":", &saveptr);
+            target = strtok_r(param, ":", &save_ptr);
+            filename = strtok_r(NULL, ":", &save_ptr);
+            filesize = strtok_r(NULL, ":", &save_ptr);
+            sender_ip = strtok_r(NULL, ":", &save_ptr);
+            sender_port = strtok_r(NULL, ":", &save_ptr);
         }
         if (target && filename && filesize &&
             sender_ip && sender_port) {
